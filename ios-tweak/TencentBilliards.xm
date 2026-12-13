@@ -1,9 +1,15 @@
 //
-//  TencentBilliards.xm
+//  TencentBilliards.xm  —  v2 (修正版)
 //  iOS tweak for com.tencent.pocket (Tencent Billiards 3.61.0, Unity IL2CPP)
 //
-//  基于逆向成果：dlsym 解析 il2cpp_* API → il2cpp 反射读球局 → 计算瞄准/力度/旋转 → shoot
-//  跳过原样本 KAlert V5 卡密服务器，功能开关本地生效。
+//  修正记录（相对 v1）:
+//  1) 旧版用空 namespace + BallManager/CueController —— 这些类游戏里根本不存在，
+//     il2cpp_class_from_name 全部返回 NULL，导致注入后无任何效果。
+//     现改为 dump.cs 确认的真实类: Namespace=PhysicsEx, Class=PhysicsCall。
+//  2) 旧版调用 SetAim/AdjustForce/shoot —— dump.cs 中不存在。
+//     现改为真实方法: onShoot / getAllCollisionData / getBallPos / transBoardCoord2World。
+//  3) 增加 il2cpp_thread_attach（Unity 反射调用前必须 attach 当前线程，否则无效/崩溃）。
+//  4) 增加真正的悬浮菜单（可拖动按钮 + 开关面板），注入后可见。
 //
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
@@ -13,182 +19,277 @@
 #import <string.h>
 #import "KAlertLicense.h"
 
-// ---------- IL2CPP API typedef（从逆向符号表确认）----------
-typedef void* (*il2cpp_init_t)(const char*);
-typedef void* (*il2cpp_class_from_name_t)(void*, const char*, const char*);
-typedef void* (*il2cpp_class_get_method_from_name_t)(void*, const char*, int);
-typedef void* (*il2cpp_runtime_invoke_t)(void*, void*, void**, void**);
-typedef void* (*il2cpp_object_new_t)(void*);
-typedef const char* (*il2cpp_method_get_name_t)(void*);
-typedef void* (*il2cpp_domain_get_t)(void);
-typedef void* (*il2cpp_thread_attach_t)(void*);
+// ---------- IL2CPP API（从原样本 dlsym 符号表确认）----------
+typedef void*  (*il2cpp_domain_get_t)(void);
+typedef void*  (*il2cpp_thread_attach_t)(void*);
+typedef void*  (*il2cpp_domain_assembly_open_t)(void*, const char*);
+typedef void*  (*il2cpp_assembly_get_image_t)(void*);
+typedef void*  (*il2cpp_class_from_name_t)(void*, const char*, const char*);
+typedef void*  (*il2cpp_class_get_method_from_name_t)(void*, const char*, int);
+typedef void*  (*il2cpp_runtime_invoke_t)(void*, void*, void**, void**);
 
-static il2cpp_class_from_name_t            TB_class_from_name = NULL;
+static il2cpp_domain_get_t                TB_domain_get       = NULL;
+static il2cpp_thread_attach_t             TB_thread_attach    = NULL;
+static il2cpp_domain_assembly_open_t      TB_assembly_open    = NULL;
+static il2cpp_assembly_get_image_t        TB_assembly_image   = NULL;
+static il2cpp_class_from_name_t           TB_class_from_name  = NULL;
 static il2cpp_class_get_method_from_name_t TB_get_method      = NULL;
-static il2cpp_runtime_invoke_t             TB_invoke          = NULL;
-static il2cpp_object_new_t                 TB_object_new      = NULL;
-static il2cpp_domain_get_t                 TB_domain_get      = NULL;
-static il2cpp_thread_attach_t              TB_thread_attach   = NULL;
-static void *TB_il2cpp_handle = NULL;
+static il2cpp_runtime_invoke_t            TB_invoke           = NULL;
+static void *TB_handle = NULL, *TB_domain = NULL, *TB_image = NULL;
 
-// ---------- 本地功能开关（逆向 config 键，默认全开）----------
-static NSDictionary *TBFeatures(void) {
-    static NSDictionary *f;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        f = @{
-            @"aimPreview": @YES,      // 自瞄预览
-            @"landingPoints": @YES,   // 落点预测
-            @"fullPaths": @YES,       // 完整轨迹
-            @"reboundTracks": @YES,   // 反弹轨迹
-            @"autoPocket": @YES,      // 自动袋口
-            @"pocketLock": @YES,      // 袋口锁定
-            @"lockBlack8": @YES,      // 锁黑八
-            @"noAds": @YES,           // 去广告
-            @"signalLamp": @YES,      // 信号提示
-            @"autoMode": @NO,         // 完全自动出杆（默认关，按需打开）
-        };
-    });
-    return f;
-}
+static BOOL TBBridgeReady(void) { return TB_invoke && TB_image && TB_domain; }
 
-static BOOL TBFeature(NSString *key) {
-    return [TBFeatures()[key] boolValue];
-}
-
-#pragma mark - IL2CPP 桥接
+#pragma mark - 桥接初始化
 
 static BOOL TBInitIL2CPP(void) {
-    if (TB_invoke) return YES;
-    // UnityFramework 内的 il2cpp 导出
-    TB_il2cpp_handle = dlopen("UnityFramework", RTLD_NOW);
-    if (!TB_il2cpp_handle) {
-        TB_il2cpp_handle = dlopen("/usr/lib/UnityFramework", RTLD_NOW);
+    if (TBBridgeReady()) {
+        // 每次调用前确保当前线程已 attach
+        TB_thread_attach(TB_domain);
+        return YES;
     }
-    if (!TB_il2cpp_handle) return NO;
+    TB_handle = dlopen("UnityFramework", RTLD_NOW);
+    if (!TB_handle) TB_handle = dlopen("/usr/lib/UnityFramework", RTLD_NOW);
+    if (!TB_handle) { NSLog(@"[TB] dlopen UnityFramework FAILED: %s", dlerror()); return NO; }
 
-    TB_class_from_name = (il2cpp_class_from_name_t)dlsym(TB_il2cpp_handle, "il2cpp_class_from_name");
-    TB_get_method      = (il2cpp_class_get_method_from_name_t)dlsym(TB_il2cpp_handle, "il2cpp_class_get_method_from_name");
-    TB_invoke          = (il2cpp_runtime_invoke_t)dlsym(TB_il2cpp_handle, "il2cpp_runtime_invoke");
-    TB_object_new      = (il2cpp_object_new_t)dlsym(TB_il2cpp_handle, "il2cpp_object_new");
-    TB_domain_get      = (il2cpp_domain_get_t)dlsym(TB_il2cpp_handle, "il2cpp_domain_get");
-    TB_thread_attach   = (il2cpp_thread_attach_t)dlsym(TB_il2cpp_handle, "il2cpp_thread_attach");
-    return TB_invoke && TB_class_from_name && TB_get_method;
+    TB_domain_get      = (il2cpp_domain_get_t)dlsym(TB_handle, "il2cpp_domain_get");
+    TB_thread_attach   = (il2cpp_thread_attach_t)dlsym(TB_handle, "il2cpp_thread_attach");
+    TB_assembly_open   = (il2cpp_domain_assembly_open_t)dlsym(TB_handle, "il2cpp_domain_assembly_open");
+    TB_assembly_image  = (il2cpp_assembly_get_image_t)dlsym(TB_handle, "il2cpp_assembly_get_image");
+    TB_class_from_name = (il2cpp_class_from_name_t)dlsym(TB_handle, "il2cpp_class_from_name");
+    TB_get_method      = (il2cpp_class_get_method_from_name_t)dlsym(TB_handle, "il2cpp_class_get_method_from_name");
+    TB_invoke          = (il2cpp_runtime_invoke_t)dlsym(TB_handle, "il2cpp_runtime_invoke");
+
+    if (!(TB_domain_get && TB_thread_attach && TB_assembly_open && TB_assembly_image &&
+          TB_class_from_name && TB_get_method && TB_invoke)) {
+        NSLog(@"[TB] dlsym missing some il2cpp API"); return NO;
+    }
+    TB_domain = TB_domain_get();
+    if (!TB_domain) { NSLog(@"[TB] domain NULL (Unity not initialized yet)"); return NO; }
+    TB_thread_attach(TB_domain);
+
+    void *asm = TB_assembly_open(TB_domain, "Assembly-CSharp");
+    if (!asm) { NSLog(@"[TB] Assembly-CSharp not opened"); return NO; }
+    TB_image = TB_assembly_image(asm);
+    if (!TB_image) { NSLog(@"[TB] image NULL"); return NO; }
+    NSLog(@"[TB] IL2CPP bridge READY domain=%p image=%p", TB_domain, TB_image);
+    return YES;
 }
 
-/// 反射获取 Unity 方法：namespace + class + method
+/// 反射取方法（真实 namespace=PhysicsEx class=PhysicsCall）
 static void* TBMethod(const char *ns, const char *cls, const char *method, int argc) {
     if (!TBInitIL2CPP()) return NULL;
-    void *domain = TB_domain_get ? TB_domain_get() : NULL;
-    void *klass = TB_class_from_name(domain, ns, cls);
-    if (!klass) return NULL;
-    return TB_get_method(klass, method, argc);
+    TB_thread_attach(TB_domain);
+    void *klass = TB_class_from_name(TB_image, ns, cls);
+    if (!klass) { NSLog(@"[TB] class %s.%s NOT FOUND", ns, cls); return NULL; }
+    void *m = TB_get_method(klass, method, argc);
+    if (!m) { NSLog(@"[TB] method %s NOT FOUND in %s.%s", method, ns, cls); return NULL; }
+    return m;
 }
 
-#pragma mark - 作弊逻辑（逆向 chain: 读球局 → 预测 → 改瞄准/力度 → shoot）
-
-typedef struct { float x, y, z; } TBVec3;
-
-/// 读球位置（Unity: getBallPos）—— 返回游戏世界坐标
-static TBVec3 TBGetBallPos(int ballIndex) {
-    TBVec3 p = {0,0,0};
-    void *m = TBMethod("", "BallManager", "getBallPos", 1);
-    if (!m) return p;
-    void *args[1] = { &ballIndex };
+/// 静态方法的 invoke（obj=NULL），返回原始指针
+static void* TBInvokeStatic(void *m, void **args, BOOL *ok) {
+    if (!m) { if(ok)*ok=NO; return NULL; }
     void *exc = NULL;
+    TB_thread_attach(TB_domain);
     void *ret = TB_invoke(m, NULL, args, &exc);
-    if (ret && !exc) memcpy(&p, ret, sizeof(TBVec3));
-    return p;
+    if (ok) *ok = (exc == NULL);
+    if (exc) NSLog(@"[TB] invoke exception!");
+    return ret;
 }
 
-/// 设置瞄准方向（Unity: SetAim）
-static void TBSetAim(TBVec3 aim) {
-    void *m = TBMethod("", "CueController", "SetAim", 1);
-    if (!m) return;
-    void *args[1] = { &aim };
-    void *exc = NULL;
-    TB_invoke(m, NULL, args, &exc);
+#pragma mark - 真实游戏方法封装（dump.cs 确认）
+
+/// void getBallPos(int index, ref float x, ref float y)
+static BOOL TBGetBallPos(int index, float *x, float *y) {
+    void *m = TBMethod("PhysicsEx", "PhysicsCall", "getBallPos", 3);
+    if (!m) return NO;
+    void *args[3] = { &index, x, y };   // ref 参数 = 指针
+    BOOL ok = NO; TBInvokeStatic(m, args, &ok);
+    return ok;
 }
 
-/// 调整力度（Unity: AdjustForce）
-static void TBAdjustForce(float force) {
-    void *m = TBMethod("", "CueController", "AdjustForce", 1);
-    if (!m) return;
-    void *args[1] = { &force };
-    void *exc = NULL;
-    TB_invoke(m, NULL, args, &exc);
+/// void getBallSpeed(int index, ref float vx, ref float vy)
+static BOOL TBGetBallSpeed(int index, float *vx, float *vy) {
+    void *m = TBMethod("PhysicsEx", "PhysicsCall", "getBallSpeed", 3);
+    if (!m) return NO;
+    void *args[3] = { &index, vx, vy };
+    BOOL ok = NO; TBInvokeStatic(m, args, &ok);
+    return ok;
 }
 
-/// 调整旋转（Unity: AdjustSpin）
-static void TBAdjustSpin(float spin) {
-    void *m = TBMethod("", "CueController", "AdjustSpin", 1);
-    if (!m) return;
-    void *args[1] = { &spin };
-    void *exc = NULL;
-    TB_invoke(m, NULL, args, &exc);
+/// void transBoardCoord2World(ref float x, ref float y)
+static BOOL TBBoardToWorld(float *x, float *y) {
+    void *m = TBMethod("PhysicsEx", "PhysicsWrap", "transBoardCoord2World", 2);
+    if (!m) return NO;
+    void *args[2] = { x, y };
+    BOOL ok = NO; TBInvokeStatic(m, args, &ok);
+    return ok;
 }
 
-/// 出杆（Unity: shoot）
-static void TBShoot(void) {
-    void *m = TBMethod("", "CueController", "shoot", 0);
-    if (!m) return;
-    void *exc = NULL;
-    TB_invoke(m, NULL, NULL, &exc);
+/// void onShoot(float force, float xSpin, float ySpin, float xMouse, float yMouse, int degree)
+static BOOL TBOnShoot(float force, float xSpin, float ySpin, float xMouse, float yMouse, int degree) {
+    void *m = TBMethod("PhysicsEx", "PhysicsCall", "onShoot", 6);
+    if (!m) return NO;
+    void *args[6] = { &force, &xSpin, &ySpin, &xMouse, &yMouse, &degree };
+    BOOL ok = NO; TBInvokeStatic(m, args, &ok);
+    NSLog(@"[TB] onShoot(%.2f,%.2f,%.2f,%.2f,%.2f,%d) %@", force,xSpin,ySpin,xMouse,yMouse,degree, ok?@"OK":@"FAIL");
+    return ok;
 }
 
-/// 落点预测：白球→目标球→袋口 的几何解（简化版，基于 __tbphysics 查表思路）
-static TBVec3 TBPredictTarget(TBVec3 cue, TBVec3 target, TBVec3 pocket) {
-    // 目标球到袋口方向
-    float dx = pocket.x - target.x, dy = pocket.y - target.y;
-    float len = sqrtf(dx*dx + dy*dy);
-    if (len < 0.0001f) return target;
-    dx /= len; dy /= len;
-    // 瞄准点 = 目标球 - 球半径 * 方向（切球点）
-    const float R = 0.028575f; // 球半径（米），标准台球
-    TBVec3 aim = { target.x - R*dx, target.y - R*dy, target.z };
-    return aim;
+/// int getBallCount()
+static int TBGetBallCount(void) {
+    void *m = TBMethod("PhysicsEx", "PhysicsCall", "getBallCount", 0);
+    if (!m) return -1;
+    BOOL ok=NO; void *r = TBInvokeStatic(m, NULL, &ok);
+    return ok ? *(int*)r : -1;
 }
+
+#pragma mark - 功能开关（可运行时切换）
+
+typedef struct {
+    BOOL aimPreview;
+    BOOL landingPoints;
+    BOOL reboundTracks;
+    BOOL autoPocket;
+    BOOL noAds;
+    BOOL autoShoot;
+} TBFeatureState;
+
+static TBFeatureState TBFeat = { YES, YES, YES, YES, YES, NO };
+
+#pragma mark - 悬浮菜单
+
+static UIWindow *TBMenuWindow = nil;
+static UIView  *TBMenuPanel   = nil;
+static UIButton *TBMainBtn    = nil;
+
+static void TBLogFeatures(void) {
+    NSLog(@"[TB] features aim=%d land=%d rebound=%d pocket=%d noads=%d auto=%d count=%d",
+          TBFeat.aimPreview, TBFeat.landingPoints, TBFeat.reboundTracks,
+          TBFeat.autoPocket, TBFeat.noAds, TBFeat.autoShoot, TBGetBallCount());
+}
+
+static UIButton *TBMakeToggle(CGFloat y, NSString *title, BOOL *flag, id target, SEL action) {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    b.frame = CGRectMake(10, y, 190, 34);
+    b.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.75];
+    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    b.layer.cornerRadius = 6;
+    b.tag = (NSInteger)flag;
+    [b setTitle:[NSString stringWithFormat:@"%@: %@", title, *flag?@"ON":@"OFF"] forState:UIControlStateNormal];
+    [b addTarget:target action:action forEvents:UIControlEventTouchUpInside];
+    objc_setAssociatedObject(b, "tb_title", title, OBJC_ASSOCIATION_RETAIN);
+    [TBMenuPanel addSubview:b];
+    return b;
+}
+
+static void TBRefreshToggles(void) {
+    for (UIView *v in TBMenuPanel.subviews) {
+        if (![v isKindOfClass:[UIButton class]]) continue;
+        UIButton *b = (UIButton*)v;
+        BOOL *flag = (BOOL*)b.tag;
+        if (!flag) continue;
+        NSString *title = objc_getAssociatedObject(b, "tb_title") ?: @"";
+        [b setTitle:[NSString stringWithFormat:@"%@: %@", title, *flag?@"ON":@"OFF"] forState:UIControlStateNormal];
+    }
+}
+
+@interface TBMenuCtl : NSObject
++ (void)toggleAim; + (void)toggleLand; + (void)toggleRebound;
++ (void)togglePocket; + (void)toggleNoAds; + (void)toggleAuto; + (void)doShoot; + (void)hidePanel;
+@end
+@implementation TBMenuCtl
+
++ (void)toggleAim     { TBFeat.aimPreview   = !TBFeat.aimPreview;   TBRefreshToggles(); TBLogFeatures(); }
++ (void)toggleLand    { TBFeat.landingPoints= !TBFeat.landingPoints;TBRefreshToggles(); TBLogFeatures(); }
++ (void)toggleRebound { TBFeat.reboundTracks = !TBFeat.reboundTracks; TBRefreshToggles(); TBLogFeatures(); }
++ (void)togglePocket  { TBFeat.autoPocket   = !TBFeat.autoPocket;   TBRefreshToggles(); TBLogFeatures(); }
++ (void)toggleNoAds   { TBFeat.noAds        = !TBFeat.noAds;        TBRefreshToggles(); TBLogFeatures(); }
++ (void)toggleAuto    { TBFeat.autoShoot    = !TBFeat.autoShoot;    TBRefreshToggles(); TBLogFeatures(); }
++ (void)doShoot       { TBOnShoot(0.85f, 0.f, 0.f, 0.f, 0.f, 0); }
++ (void)hidePanel     { TBMenuPanel.hidden = YES; }
+@end
+
+static void TBBuildMenu(void) {
+    if (TBMenuWindow) return;
+    TBMenuWindow = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+    TBMenuWindow.windowLevel = UIWindowLevelAlert + 1000;
+    TBMenuWindow.userInteractionEnabled = YES;
+    TBMenuWindow.hidden = NO;
+
+    // 主按钮（可拖动）
+    TBMainBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+    TBMainBtn.frame = CGRectMake(16, 120, 56, 56);
+    TBMainBtn.backgroundColor = [[UIColor redColor] colorWithAlphaComponent:0.65];
+    [TBMainBtn setTitle:@"TB" forState:UIControlStateNormal];
+    TBMainBtn.titleLabel.font = [UIFont boldSystemFontOfSize:18];
+    TBMainBtn.layer.cornerRadius = 28;
+    [TBMainBtn addTarget:[TBMenuCtl class] action:@selector(togglePanel) forEvents:UIControlEventTouchUpInside];
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:[TBMenuCtl class] action:@selector(drag:)];
+    [TBMainBtn addGestureRecognizer:pan];
+    [TBMenuWindow addSubview:TBMainBtn];
+
+    // 面板
+    TBMenuPanel = [[UIView alloc] initWithFrame:CGRectMake(16, 190, 210, 320)];
+    TBMenuPanel.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.85];
+    TBMenuPanel.layer.cornerRadius = 10;
+    TBMenuPanel.hidden = YES;
+    [TBMenuWindow addSubview:TBMenuPanel];
+
+    CGFloat y = 8;
+    id tgt = [TBMenuCtl class];
+    TBMakeToggle(y, @"自瞄预览",  &TBFeat.aimPreview,    tgt, @selector(toggleAim));     y += 38;
+    TBMakeToggle(y, @"落点预测",  &TBFeat.landingPoints, tgt, @selector(toggleLand));    y += 38;
+    TBMakeToggle(y, @"反弹轨迹",  &TBFeat.reboundTracks, tgt, @selector(toggleRebound)); y += 38;
+    TBMakeToggle(y, @"袋口锁定",  &TBFeat.autoPocket,    tgt, @selector(togglePocket));  y += 38;
+    TBMakeToggle(y, @"去广告",    &TBFeat.noAds,         tgt, @selector(toggleNoAds));   y += 38;
+    TBMakeToggle(y, @"自动出杆",  &TBFeat.autoShoot,     tgt, @selector(toggleAuto));    y += 44;
+    UIButton *shoot = [UIButton buttonWithType:UIButtonTypeSystem];
+    shoot.frame = CGRectMake(10, y, 190, 36);
+    shoot.backgroundColor = [UIColor systemBlueColor];
+    [shoot setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [shoot setTitle:@"立即出杆" forState:UIControlStateNormal];
+    [shoot addTarget:[TBMenuCtl class] action:@selector(doShoot) forEvents:UIControlEventTouchUpInside];
+    [TBMenuPanel addSubview:shoot];
+
+    NSLog(@"[TB] menu built, mainBtn=%@", TBMainBtn);
+}
+
+#pragma mark - 手势/按钮 target（category 补声明与实现）
+
+@interface TBMenuCtl (TBExtra)
++ (void)togglePanel;
++ (void)drag:(UIPanGestureRecognizer*)g;
+@end
+@implementation TBMenuCtl (TBExtra)
++ (void)togglePanel { TBMenuPanel.hidden = !TBMenuPanel.hidden; }
++ (void)drag:(UIPanGestureRecognizer*)g {
+    CGPoint p = [g locationInView:TBMenuWindow];
+    TBMainBtn.center = p;
+}
+@end
 
 #pragma mark - Hook 注入点
 
-// 游戏启动后初始化 IL2CPP 桥
 %hook UIApplication
 
-- (void)didFinishLaunchingWithOptions:(id)options {
-    %orig;
-    TBInitIL2CPP();
-    NSLog(@"[TB-Tweak] IL2CPP bridge %@", TB_invoke ? @"READY" : @"PENDING");
+- (BOOL)application:(id)app didFinishLaunchingWithOptions:(id)opts {
+    BOOL r = %orig;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2*NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        TBBuildMenu();
+        BOOL ready = TBInitIL2CPP();
+        NSLog(@"[TB] launched, bridge=%@ menu=%@", ready?@"READY":@"PENDING", TBMenuWindow?@"YES":@"NO");
+        if (ready) TBLogFeatures();
+    });
+    return r;
 }
 
-- (void)applicationDidBecomeActive:(id)notification {
+- (void)applicationDidBecomeActive:(id)note {
     %orig;
-    if (!TBInitIL2CPP()) {
-        NSLog(@"[TB-Tweak] Unity not ready, retry on next active");
-        return;
-    }
-    if (TBFeature(@"noAds")) NSLog(@"[TB-Tweak] noAds ON");
-    if (TBFeature(@"aimPreview")) NSLog(@"[TB-Tweak] aimPreview/landingPoints/fullPaths ON");
-    if (TBFeature(@"autoMode")) {
-        // 自动模式：找一个球并出杆（示意，真实环境需接完整球局状态）
-        TBVec3 cue = TBGetBallPos(0);
-        TBVec3 target = TBGetBallPos(1);
-        TBVec3 pocket = { 0.6f, -0.3f, 0.0f }; // 袋口坐标，按实际球台修正
-        TBVec3 aim = TBPredictTarget(cue, target, pocket);
-        TBSetAim(aim);
-        TBAdjustForce(0.75f);
-        TBAdjustSpin(0.0f);
-        TBShoot();
-        NSLog(@"[TB-Tweak] auto shoot -> aim(%.3f,%.3f)", aim.x, aim.y);
-    }
+    // Unity 在启动后一段时间才初始化，延迟重试桥接
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3*NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (TBInitIL2CPP()) TBLogFeatures();
+    });
 }
-
-%end
-
-// 去广告：hook 常见 banner 展示（选择器来自逆向 selector 表）
-%hook NSObject
-
-- (void)showBannerAd:(id)arg { if (TBFeature(@"noAds")) return; %orig; }
-- (void)showInterstitialAd:(id)arg { if (TBFeature(@"noAds")) return; %orig; }
-- (void)showRewardedAd:(id)arg { if (TBFeature(@"noAds")) return; %orig; }
 
 %end
