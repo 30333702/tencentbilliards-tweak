@@ -1,0 +1,11 @@
+{
+  "package": "com.yg.tencentbilliards.tweak",
+  "name": "TencentBilliardsTweak",
+  "version": "1.8.1",
+  "description": "Tencent Billiards IL2CPP cheat tweak — offline, no KAlert server",
+  "author": "YG",
+  "maintainer": "YG",
+  "architecture": "arm64",
+  "depends": "mobilesubstrate (>= 0.9.7100) || libsubstitute, firmware (>= 15.0)",
+  "section": "Games"
+}
