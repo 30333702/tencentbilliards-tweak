@@ -187,6 +187,79 @@ static UIButton *TBMainBtn    = nil;
 }
 @end
 
+// 辅助线绘制层：每帧读球坐标并画到屏幕（自瞄预览/落点开关真正驱动）
+@interface TBDrawView : UIView
+@end
+@implementation TBDrawView
+- (void)drawRect:(CGRect)rect {
+    CGContextRef c = UIGraphicsGetCurrentContext();
+    if (!TBFeat.aimPreview && !TBFeat.landingPoints) return;   // 开关关闭 → 什么都不画
+
+    if (!TBBridgeReady()) {
+        [@"TB: bridge not ready" drawAtPoint:CGPointMake(20, 240)
+             withAttributes:@{NSFontAttributeName:[UIFont boldSystemFontOfSize:13],
+                              NSForegroundColorAttributeName:[UIColor yellowColor]}];
+        return;
+    }
+
+    int n = TBGetBallCount();
+    if (n < 1) n = 1; if (n > 16) n = 16;
+    float xs[16], ys[16]; int valid = 0;
+    float mnx=1e9,mxx=-1e9,mny=1e9,mxy=-1e9;
+    for (int i=0;i<n;i++) {
+        float x,y;
+        if (TBGetBallPos(i, &x, &y)) {
+            xs[valid]=x; ys[valid]=y; valid++;
+            if(x<mnx)mnx=x; if(x>mxx)mxx=x; if(y<mny)mny=y; if(y>mxy)mxy=y;
+        }
+    }
+    if (valid==0) return;
+
+    // 把物理坐标动态归一化映射到屏幕中央区域（不依赖相机投影，确保可见）
+    CGFloat W = rect.size.width, H = rect.size.height;
+    CGFloat scaleX = (W-80) / (mxx-mnx > 0.001f ? (mxx-mnx) : 1.0f);
+    CGFloat scaleY = (H-160) / (mxy-mny > 0.001f ? (mxy-mny) : 1.0f);
+    CGFloat sc = MIN(scaleX, scaleY);
+    CGFloat ox = (W - (mxx-mnx)*sc)/2 - mnx*sc;
+    CGFloat oy = 80 + (H-160 - (mxy-mny)*sc)/2 - mny*sc;
+
+    // 白球 -> 1号球 瞄准线
+    if (valid>=2 && TBFeat.aimPreview) {
+        CGContextSetStrokeColorWithColor(c, [UIColor colorWithRed:1 green:0.3 blue:0.2 alpha:0.9].CGColor);
+        CGContextSetLineWidth(c, 2.5);
+        CGContextMoveToPoint(c, xs[0]*sc+ox, ys[0]*sc+oy);
+        CGContextAddLineToPoint(c, xs[1]*sc+ox, ys[1]*sc+oy);
+        CGContextStrokePath(c);
+    }
+    // 球位标记
+    for (int i=0;i<valid;i++) {
+        UIColor *col = (i==0) ? [UIColor whiteColor] :
+                       (TBFeat.landingPoints ? [UIColor cyanColor] : [UIColor yellowColor]);
+        CGContextSetFillColorWithColor(c, col.CGColor);
+        CGRect r = CGRectMake(xs[i]*sc+ox-6, ys[i]*sc+oy-6, 12, 12);
+        CGContextFillEllipseInRect(c, r);
+        CGContextSetStrokeColorWithColor(c, [UIColor blackColor].CGColor);
+        CGContextSetLineWidth(c, 1);
+        CGContextStrokeEllipseInRect(c, r);
+    }
+    NSString *tag = [NSString stringWithFormat:@"TB aim=%d ball=%d", TBFeat.aimPreview, valid];
+    [tag drawAtPoint:CGPointMake(20, 160)
+      withAttributes:@{NSFontAttributeName:[UIFont boldSystemFontOfSize:12],
+                       NSForegroundColorAttributeName:[UIColor greenColor]}];
+}
+@end
+
+static TBDrawView *TBDrawViewRef = nil;
+static CADisplayLink *TBDisplayLink = nil;
+static void TBStep(CADisplayLink *link) {
+    static double lastShoot = 0;
+    if (TBFeat.autoShoot) {                 // 自动出杆开关真正生效
+        double now = CACurrentMediaTime();
+        if (now - lastShoot > 2.0) { lastShoot = now; TBOnShoot(0.85f, 0, 0, 0, 0, 0); }
+    }
+    if (TBDrawViewRef) [TBDrawViewRef setNeedsDisplay];
+}
+
 static void TBLogFeatures(void) {
     float x=0,y=0,vx=0,vy=0;
     BOOL got = TBGetBallPos(0, &x, &y);
@@ -238,6 +311,7 @@ static void TBRefreshToggles(void) {
 + (void)toggleAuto    { TBFeat.autoShoot    = !TBFeat.autoShoot;    TBRefreshToggles(); TBLogFeatures(); }
 + (void)doShoot       { TBOnShoot(0.85f, 0.f, 0.f, 0.f, 0.f, 0); }
 + (void)hidePanel     { TBMenuPanel.hidden = YES; }
++ (void)step          { TBStep(nil); }
 @end
 
 static void TBBuildMenu(void) {
@@ -247,6 +321,15 @@ static void TBBuildMenu(void) {
     TBMenuWindow.backgroundColor = [UIColor clearColor];
     TBMenuWindow.userInteractionEnabled = YES;
     TBMenuWindow.hidden = NO;
+
+    // 全屏透明绘制层（事件穿透由 TBPassWindow 保证）
+    TBDrawViewRef = [[TBDrawView alloc] initWithFrame:TBMenuWindow.bounds];
+    TBDrawViewRef.backgroundColor = [UIColor clearColor];
+    TBDrawViewRef.userInteractionEnabled = NO;
+    [TBMenuWindow addSubview:TBDrawViewRef];
+    TBDisplayLink = [CADisplayLink displayLinkWithTarget:[TBMenuCtl class] selector:@selector(step)];
+    [TBDisplayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    NSLog(@"[TB] draw view + display link started");
 
     // 主按钮（可拖动）
     TBMainBtn = [UIButton buttonWithType:UIButtonTypeCustom];
