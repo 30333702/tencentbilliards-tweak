@@ -67,9 +67,9 @@ static BOOL TBInitIL2CPP(void) {
     if (!TB_domain) { NSLog(@"[TB] domain NULL (Unity not initialized yet)"); return NO; }
     TB_thread_attach(TB_domain);
 
-    void *asm = TB_assembly_open(TB_domain, "Assembly-CSharp");
-    if (!asm) { NSLog(@"[TB] Assembly-CSharp not opened"); return NO; }
-    TB_image = TB_assembly_image(asm);
+    void *asmHandle = TB_assembly_open(TB_domain, "Assembly-CSharp");
+    if (!asmHandle) { NSLog(@"[TB] Assembly-CSharp not opened"); return NO; }
+    TB_image = TB_assembly_image(asmHandle);
     if (!TB_image) { NSLog(@"[TB] image NULL"); return NO; }
     NSLog(@"[TB] IL2CPP bridge READY domain=%p image=%p", TB_domain, TB_image);
     return YES;
@@ -177,7 +177,7 @@ static UIButton *TBMakeToggle(CGFloat y, NSString *title, BOOL *flag, id target,
     b.layer.cornerRadius = 6;
     b.tag = (NSInteger)flag;
     [b setTitle:[NSString stringWithFormat:@"%@: %@", title, *flag?@"ON":@"OFF"] forState:UIControlStateNormal];
-    [b addTarget:target action:action forEvents:UIControlEventTouchUpInside];
+    [b addTarget:target action:action forControlEvents:UIControlEventTouchUpInside];
     objc_setAssociatedObject(b, "tb_title", title, OBJC_ASSOCIATION_RETAIN);
     [TBMenuPanel addSubview:b];
     return b;
@@ -224,7 +224,7 @@ static void TBBuildMenu(void) {
     [TBMainBtn setTitle:@"TB" forState:UIControlStateNormal];
     TBMainBtn.titleLabel.font = [UIFont boldSystemFontOfSize:18];
     TBMainBtn.layer.cornerRadius = 28;
-    [TBMainBtn addTarget:[TBMenuCtl class] action:@selector(togglePanel) forEvents:UIControlEventTouchUpInside];
+    [TBMainBtn addTarget:[TBMenuCtl class] action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:[TBMenuCtl class] action:@selector(drag:)];
     [TBMainBtn addGestureRecognizer:pan];
     [TBMenuWindow addSubview:TBMainBtn];
@@ -249,7 +249,7 @@ static void TBBuildMenu(void) {
     shoot.backgroundColor = [UIColor systemBlueColor];
     [shoot setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     [shoot setTitle:@"立即出杆" forState:UIControlStateNormal];
-    [shoot addTarget:[TBMenuCtl class] action:@selector(doShoot) forEvents:UIControlEventTouchUpInside];
+    [shoot addTarget:[TBMenuCtl class] action:@selector(doShoot) forControlEvents:UIControlEventTouchUpInside];
     [TBMenuPanel addSubview:shoot];
 
     NSLog(@"[TB] menu built, mainBtn=%@", TBMainBtn);
