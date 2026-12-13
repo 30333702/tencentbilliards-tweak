@@ -13,10 +13,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Theos (manual, avoid installer API call)
+      - name: Install Theos (manual) + ldid
         run: |
           set -e
           git clone --recurse-submodules --depth=1 https://github.com/theos/theos.git "$HOME/theos"
+          brew install ldid
           echo "THEOS=$HOME/theos" >> $GITHUB_ENV
           echo "$HOME/theos/bin" >> $GITHUB_PATH
 
