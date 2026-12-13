@@ -163,6 +163,30 @@ static UIWindow *TBMenuWindow = nil;
 static UIView  *TBMenuPanel   = nil;
 static UIButton *TBMainBtn    = nil;
 
+// 事件穿透 window：只有 TB 按钮和面板接收触摸，其余区域透传给游戏
+@interface TBPassWindow : UIWindow
+@end
+@implementation TBPassWindow
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    // 面板可见时，面板区域内的触摸交给面板
+    if (TBMenuPanel && !TBMenuPanel.hidden &&
+        CGRectContainsPoint(TBMenuPanel.frame, point)) {
+        return [super hitTest:point withEvent:event];
+    }
+    // 主按钮区域内的触摸交给按钮
+    if (TBMainBtn && CGRectContainsPoint(TBMainBtn.frame, point)) {
+        return [super hitTest:point withEvent:event];
+    }
+    // 其它所有区域：返回 nil，事件穿透到游戏
+    return nil;
+}
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    if (TBMenuPanel && !TBMenuPanel.hidden && CGRectContainsPoint(TBMenuPanel.frame, point)) return YES;
+    if (TBMainBtn && CGRectContainsPoint(TBMainBtn.frame, point)) return YES;
+    return NO;
+}
+@end
+
 static void TBLogFeatures(void) {
     float x=0,y=0,vx=0,vy=0;
     BOOL got = TBGetBallPos(0, &x, &y);
@@ -218,8 +242,9 @@ static void TBRefreshToggles(void) {
 
 static void TBBuildMenu(void) {
     if (TBMenuWindow) return;
-    TBMenuWindow = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+    TBMenuWindow = [[TBPassWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
     TBMenuWindow.windowLevel = UIWindowLevelAlert + 1000;
+    TBMenuWindow.backgroundColor = [UIColor clearColor];
     TBMenuWindow.userInteractionEnabled = YES;
     TBMenuWindow.hidden = NO;
 
