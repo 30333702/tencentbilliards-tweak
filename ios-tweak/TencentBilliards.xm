@@ -41,36 +41,63 @@ static BOOL TBBridgeReady(void) { return TB_invoke && TB_image && TB_domain; }
 
 #pragma mark - 桥接初始化
 
+static char TBStatus[256] = "init";  // 诊断状态，直接画到屏幕
+
+static void TBSetStatus(const char *s) { strncpy(TBStatus, s, sizeof(TBStatus)-1); }
+
 static BOOL TBInitIL2CPP(void) {
-    if (TBBridgeReady()) {
-        // 每次调用前确保当前线程已 attach
-        TB_thread_attach(TB_domain);
-        return YES;
+    if (TBBridgeReady()) { TB_thread_attach(TB_domain); return YES; }
+
+    // iOS 上 UnityFramework 通常已由游戏加载，符号在全局符号表；优先 RTLD_DEFAULT
+    TB_domain_get      = (il2cpp_domain_get_t)dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
+    TB_thread_attach   = (il2cpp_thread_attach_t)dlsym(RTLD_DEFAULT, "il2cpp_thread_attach");
+    TB_assembly_open   = (il2cpp_domain_assembly_open_t)dlsym(RTLD_DEFAULT, "il2cpp_domain_assembly_open");
+    TB_assembly_image  = (il2cpp_assembly_get_image_t)dlsym(RTLD_DEFAULT, "il2cpp_assembly_get_image");
+    TB_class_from_name = (il2cpp_class_from_name_t)dlsym(RTLD_DEFAULT, "il2cpp_class_from_name");
+    TB_get_method      = (il2cpp_class_get_method_from_name_t)dlsym(RTLD_DEFAULT, "il2cpp_class_get_method_from_name");
+    TB_invoke          = (il2cpp_runtime_invoke_t)dlsym(RTLD_DEFAULT, "il2cpp_runtime_invoke");
+
+    // 兜底：dlopen 各种可能的路径
+    if (!TB_invoke) {
+        const char *paths[] = {
+            "UnityFramework", "/usr/lib/UnityFramework",
+            "@executable_path/Frameworks/UnityFramework.framework/UnityFramework",
+            "UnityFramework.framework/UnityFramework", NULL
+        };
+        for (int i=0; paths[i]; i++) {
+            TB_handle = dlopen(paths[i], RTLD_NOW);
+            if (TB_handle) {
+                TB_invoke          = (il2cpp_runtime_invoke_t)dlsym(TB_handle, "il2cpp_runtime_invoke");
+                TB_domain_get      = (il2cpp_domain_get_t)dlsym(TB_handle, "il2cpp_domain_get");
+                TB_thread_attach   = (il2cpp_thread_attach_t)dlsym(TB_handle, "il2cpp_thread_attach");
+                TB_assembly_open   = (il2cpp_domain_assembly_open_t)dlsym(TB_handle, "il2cpp_domain_assembly_open");
+                TB_assembly_image  = (il2cpp_assembly_get_image_t)dlsym(TB_handle, "il2cpp_assembly_get_image");
+                TB_class_from_name = (il2cpp_class_from_name_t)dlsym(TB_handle, "il2cpp_class_from_name");
+                TB_get_method      = (il2cpp_class_get_method_from_name_t)dlsym(TB_handle, "il2cpp_class_get_method_from_name");
+                if (TB_invoke) { NSLog(@"[TB] dlopen OK: %s", paths[i]); break; }
+            }
+        }
     }
-    TB_handle = dlopen("UnityFramework", RTLD_NOW);
-    if (!TB_handle) TB_handle = dlopen("/usr/lib/UnityFramework", RTLD_NOW);
-    if (!TB_handle) { NSLog(@"[TB] dlopen UnityFramework FAILED: %s", dlerror()); return NO; }
-
-    TB_domain_get      = (il2cpp_domain_get_t)dlsym(TB_handle, "il2cpp_domain_get");
-    TB_thread_attach   = (il2cpp_thread_attach_t)dlsym(TB_handle, "il2cpp_thread_attach");
-    TB_assembly_open   = (il2cpp_domain_assembly_open_t)dlsym(TB_handle, "il2cpp_domain_assembly_open");
-    TB_assembly_image  = (il2cpp_assembly_get_image_t)dlsym(TB_handle, "il2cpp_assembly_get_image");
-    TB_class_from_name = (il2cpp_class_from_name_t)dlsym(TB_handle, "il2cpp_class_from_name");
-    TB_get_method      = (il2cpp_class_get_method_from_name_t)dlsym(TB_handle, "il2cpp_class_get_method_from_name");
-    TB_invoke          = (il2cpp_runtime_invoke_t)dlsym(TB_handle, "il2cpp_runtime_invoke");
-
     if (!(TB_domain_get && TB_thread_attach && TB_assembly_open && TB_assembly_image &&
           TB_class_from_name && TB_get_method && TB_invoke)) {
-        NSLog(@"[TB] dlsym missing some il2cpp API"); return NO;
+        TBSetStatus("ERR:il2cpp symbols not found");
+        NSLog(@"[TB] dlsym missing il2cpp API get=%p attach=%p asm=%p img=%p cls=%p meth=%p invoke=%p",
+              TB_domain_get,TB_thread_attach,TB_assembly_open,TB_assembly_image,TB_class_from_name,TB_get_method,TB_invoke);
+        return NO;
     }
     TB_domain = TB_domain_get();
-    if (!TB_domain) { NSLog(@"[TB] domain NULL (Unity not initialized yet)"); return NO; }
+    if (!TB_domain) { TBSetStatus("ERR:domain NULL (wait)"); NSLog(@"[TB] domain NULL"); return NO; }
     TB_thread_attach(TB_domain);
 
     void *asmHandle = TB_assembly_open(TB_domain, "Assembly-CSharp");
-    if (!asmHandle) { NSLog(@"[TB] Assembly-CSharp not opened"); return NO; }
+    if (!asmHandle) {
+        // 兜底：用 domain_get_assemblies 列第一个 assembly
+        TBSetStatus("ERR:Assembly-CSharp not open");
+        NSLog(@"[TB] Assembly-CSharp not opened"); return NO;
+    }
     TB_image = TB_assembly_image(asmHandle);
-    if (!TB_image) { NSLog(@"[TB] image NULL"); return NO; }
+    if (!TB_image) { TBSetStatus("ERR:image NULL"); return NO; }
+    TBSetStatus("OK:bridge ready");
     NSLog(@"[TB] IL2CPP bridge READY domain=%p image=%p", TB_domain, TB_image);
     return YES;
 }
@@ -80,9 +107,17 @@ static void* TBMethod(const char *ns, const char *cls, const char *method, int a
     if (!TBInitIL2CPP()) return NULL;
     TB_thread_attach(TB_domain);
     void *klass = TB_class_from_name(TB_image, ns, cls);
-    if (!klass) { NSLog(@"[TB] class %s.%s NOT FOUND", ns, cls); return NULL; }
+    if (!klass) {
+        TBSetStatus("ERR:class PhysicsCall not found");
+        NSLog(@"[TB] class %s.%s NOT FOUND", ns, cls); return NULL;
+    }
     void *m = TB_get_method(klass, method, argc);
-    if (!m) { NSLog(@"[TB] method %s NOT FOUND in %s.%s", method, ns, cls); return NULL; }
+    if (!m) {
+        static char ms[128]; snprintf(ms,sizeof(ms),"ERR:method %s not found",method);
+        TBSetStatus(ms);
+        NSLog(@"[TB] method %s NOT FOUND in %s.%s", method, ns, cls); return NULL;
+    }
+    TBSetStatus("OK:method found");
     return m;
 }
 
@@ -196,9 +231,10 @@ static UIButton *TBMainBtn    = nil;
     if (!TBFeat.aimPreview && !TBFeat.landingPoints) return;   // 开关关闭 → 什么都不画
 
     if (!TBBridgeReady()) {
-        [@"TB: bridge not ready" drawAtPoint:CGPointMake(20, 240)
-             withAttributes:@{NSFontAttributeName:[UIFont boldSystemFontOfSize:13],
-                              NSForegroundColorAttributeName:[UIColor yellowColor]}];
+        NSString *d = [NSString stringWithFormat:@"TB: %s", TBStatus];
+        [d drawAtPoint:CGPointMake(20, 240)
+          withAttributes:@{NSFontAttributeName:[UIFont boldSystemFontOfSize:12],
+                           NSForegroundColorAttributeName:[UIColor yellowColor]}];
         return;
     }
 
