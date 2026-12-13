@@ -30,9 +30,9 @@
 + (BOOL)verifyConfig:(NSDictionary *)config signatureBase64:(NSString *)sigB64 {
     NSMutableDictionary *c = [config mutableCopy];
     [c removeObjectForKey:@"signature"];
-    NSData *data = [NSJSONSerialization dataWithJSONObject:c
-                                                   options:NSJSONWritingSortedKeys
-                                                     error:nil];
+    NSJSONWritingOptions opts = 0;
+    if (@available(iOS 11.0, *)) opts = NSJSONWritingSortedKeys;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:c options:opts error:nil];
     NSData *sig = [[NSData alloc] initWithBase64EncodedString:sigB64 options:0];
     SecKeyRef key = [self newPublicKey];
     if (!key) return NO;
