@@ -259,6 +259,11 @@ static void TBBuildMenu(void) {
     [TBMenuPanel addSubview:shoot];
 
     NSLog(@"[TB] menu built, mainBtn=%@", TBMainBtn);
+    // 首次进入游戏自动展示面板 4 秒，让用户知道菜单存在；之后点 TB 按钮唤醒
+    TBMenuPanel.hidden = NO;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4*NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        TBMenuPanel.hidden = YES;
+    });
 }
 
 #pragma mark - 手势/按钮 target（category 补声明与实现）
@@ -275,27 +280,31 @@ static void TBBuildMenu(void) {
 }
 @end
 
-#pragma mark - Hook 注入点
+#pragma mark - 启动引导（用通知中心，不依赖 AppDelegate 类名）
 
-%hook UIApplication
-
-- (BOOL)application:(id)app didFinishLaunchingWithOptions:(id)opts {
-    BOOL r = %orig;
+static void TBOnLaunch(NSNotification *n) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2*NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         TBBuildMenu();
         BOOL ready = TBInitIL2CPP();
         NSLog(@"[TB] launched, bridge=%@ menu=%@", ready?@"READY":@"PENDING", TBMenuWindow?@"YES":@"NO");
         if (ready) TBLogFeatures();
     });
-    return r;
 }
 
-- (void)applicationDidBecomeActive:(id)note {
-    %orig;
-    // Unity 在启动后一段时间才初始化，延迟重试桥接
+static void TBOnActive(NSNotification *n) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3*NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        // Unity 初始化较晚，重试建菜单 + 桥接
+        TBBuildMenu();
         if (TBInitIL2CPP()) TBLogFeatures();
     });
 }
 
-%end
+%ctor {
+    @autoreleasepool {
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        [nc addObserverForName:UIApplicationDidFinishLaunchingNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n){ TBOnLaunch(n); }];
+        [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n){ TBOnActive(n); }];
+        NSLog(@"[TB] tweak loaded, notification observers registered");
+    }
+}
+
