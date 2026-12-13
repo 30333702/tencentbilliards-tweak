@@ -85,16 +85,6 @@ static void* TBMethod(const char *ns, const char *cls, const char *method, int a
     return TB_get_method(klass, method, argc);
 }
 
-/// Unity 静态/实例方法调用封装
-static id TBCall(const char *ns, const char *cls, const char *method, int argc, void **args) {
-    void *m = TBMethod(ns, cls, method, argc);
-    if (!m) return nil;
-    void *exc = NULL;
-    void *ret = TB_invoke(m, NULL, args, &exc);
-    if (exc) return nil;
-    return (__bridge id)ret;
-}
-
 #pragma mark - 作弊逻辑（逆向 chain: 读球局 → 预测 → 改瞄准/力度 → shoot）
 
 typedef struct { float x, y, z; } TBVec3;
