@@ -164,9 +164,15 @@ static UIView  *TBMenuPanel   = nil;
 static UIButton *TBMainBtn    = nil;
 
 static void TBLogFeatures(void) {
-    NSLog(@"[TB] features aim=%d land=%d rebound=%d pocket=%d noads=%d auto=%d count=%d",
+    float x=0,y=0,vx=0,vy=0;
+    BOOL got = TBGetBallPos(0, &x, &y);
+    TBGetBallSpeed(0, &vx, &vy);
+    TBBoardToWorld(&x, &y);
+    NSLog(@"[TB] features aim=%d land=%d rebound=%d pocket=%d noads=%d auto=%d",
           TBFeat.aimPreview, TBFeat.landingPoints, TBFeat.reboundTracks,
-          TBFeat.autoPocket, TBFeat.noAds, TBFeat.autoShoot, TBGetBallCount());
+          TBFeat.autoPocket, TBFeat.noAds, TBFeat.autoShoot);
+    NSLog(@"[TB] physics: ballCount=%d ball0=(%.3f,%.3f) read=%@ (>=0 means IL2CPP reflection works)",
+          TBGetBallCount(), x, y, got?@"YES":@"NO");
 }
 
 static UIButton *TBMakeToggle(CGFloat y, NSString *title, BOOL *flag, id target, SEL action) {
